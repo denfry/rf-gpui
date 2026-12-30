@@ -838,8 +838,10 @@ impl DirectWriteState {
 
             // Take the line's ascent and descent from the requested fonts only. DirectWrite's line
             // metrics also cover fallback fonts, so typing a character drawn with a taller
-            // fallback font would move the whole line's baseline. DirectWrite puts a font's line
-            // gap above the baseline, so the ascent includes it here too.
+            // fallback font would move the whole line's baseline. A font's line gap is left out:
+            // DirectWrite puts all of it above the baseline, and since a line is centered in its
+            // line height by ascent and descent, a font with a large gap (many Japanese OpenType
+            // fonts) was drawn half that gap too low and cut off at the bottom.
             let (ascent, descent) =
                 font_runs
                     .iter()
@@ -847,7 +849,7 @@ impl DirectWriteState {
                         let metrics = self.font_metrics(run.font_id);
                         let scale = font_size / metrics.units_per_em as f32;
                         (
-                            ascent.max(scale * (metrics.ascent + metrics.line_gap)),
+                            ascent.max(scale * metrics.ascent),
                             descent.max(scale * -metrics.descent),
                         )
                     });
@@ -1691,12 +1693,40 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 || {
                     let font = font_face_to_font(font_face, &self.locale)
                         .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
-                    let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
+                    let selected = match context.text_system.font_to_font_id.get(&font) {
+                        Some(&font_id) => Some(font_id),
                         None => context
                             .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
+                            .select_and_cache_font(context.components, &font),
+                    };
+                    // The family name may name another file than the one DirectWrite shaped with: two
+                    // fonts installed under one name (an app's own copy of Cascadia Mono beside Windows'
+                    // one), whose glyph ids differ, so the run drew another font's glyphs in their place
+                    // (Arabic typed in inalterm, 2026-12-22). A face from another file is cached as itself.
+                    let same_file = |id: FontId| {
+                        let ours =
+                            FontFileKey::for_face(&context.text_system.fonts[id.0].font_face);
+                        ours.is_some() && ours == FontFileKey::for_face(font_face)
+                    };
+                    let font_id = match selected {
+                        Some(font_id) if same_file(font_id) => font_id,
+                        _ => {
+                            let features = DirectWriteState::generate_font_features(
+                                &context.components.factory,
+                                &FontFeatures::default(),
+                            )
+                            .map_err(|_| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
+                            let info = FontInfo {
+                                font_family_h: HSTRING::from(font.family.as_ref()),
+                                face_info: font_face_info(font_face),
+                                font_face: font_face.clone(),
+                                features,
+                                fallbacks: None,
+                                font_collection: context.text_system.system_font_collection.clone(),
+                                autohint: OnceLock::new(),
+                            };
+                            context.text_system.cache_font_info(info, font_face_key)
+                        }
                     };
                     context
                         .text_system
@@ -1969,10 +1999,10 @@ fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
 }
 
 fn font_style_from_dwrite(value: DWRITE_FONT_STYLE) -> FontStyle {
-    match value.0 {
-        0 => FontStyle::Normal,
-        1 => FontStyle::Italic,
-        2 => FontStyle::Oblique,
+    match value {
+        DWRITE_FONT_STYLE_NORMAL => FontStyle::Normal,
+        DWRITE_FONT_STYLE_ITALIC => FontStyle::Italic,
+        DWRITE_FONT_STYLE_OBLIQUE => FontStyle::Oblique,
         _ => unreachable!(),
     }
 }
@@ -2477,6 +2507,68 @@ mod tests {
             assert_eq!(line.x_for_index(2), px(0.));
             assert_eq!(line.closest_index_for_x(px(1.)), text.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_fonts_line_gap_does_not_push_its_text_down() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&gpui::font("Arial"))?;
+        let metrics = system.font_metrics(font_id);
+        assert!(metrics.line_gap > 0., "Arial has a line gap");
+        let text = "Search";
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+        }];
+        let line = system.layout_line(text, px(100.), &runs);
+        assert_eq!(line.ascent, metrics.ascent(px(100.)));
+        assert_eq!(line.descent, -metrics.descent(px(100.)));
+        Ok(())
+    }
+
+    #[test]
+    fn italic_fallback_glyphs_belong_to_the_font_of_their_run() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Italic.ttf"
+            )),
+        ])?;
+        let font_id = system.font_id(&Font {
+            family: "Consolas".into(),
+            style: gpui::FontStyle::Italic,
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..Default::default()
+        })?;
+        // Powerline symbols, which Consolas doesn't have. Lilex's regular and italic files have
+        // them at different glyph ids.
+        let text = "\u{e0b0}\u{e0b2}";
+        let layout = system.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        let mut compared = 0;
+        for run in &layout.runs {
+            assert_ne!(run.font_id, font_id);
+            for glyph in &run.glyphs {
+                let character = text[glyph.index..].chars().next().context("no character")?;
+                assert_eq!(
+                    system.glyph_for_char(run.font_id, character),
+                    Some(glyph.id),
+                    "the run's font has another glyph for {character:?}"
+                );
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 2);
         Ok(())
     }
 

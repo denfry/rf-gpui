@@ -20,8 +20,8 @@ pub(crate) const GNOME_COPIED_FILES_MIME_TYPE: &str = "x-special/gnome-copied-fi
 /// The files an item holds, if it holds any: its first `ExternalPaths` entry.
 pub(crate) fn paths_of(item: &ClipboardItem) -> Option<&ExternalPaths> {
     item.entries().iter().find_map(|entry| match entry {
-        ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => Some(paths),
-        _ => None,
+        ClipboardEntry::ExternalPaths(paths) => (!paths.paths().is_empty()).then_some(paths),
+        ClipboardEntry::Image(_) | ClipboardEntry::String(_) => None,
     })
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn bytes_for(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>
 fn text_of(entry: &ClipboardEntry) -> Option<String> {
     match entry {
         ClipboardEntry::String(string) => Some(string.text().clone()),
-        _ => None,
+        ClipboardEntry::ExternalPaths(_) | ClipboardEntry::Image(_) => None,
     }
 }
 

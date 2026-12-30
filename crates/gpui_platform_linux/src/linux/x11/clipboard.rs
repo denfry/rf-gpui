@@ -19,7 +19,6 @@
 // https://freedesktop.org/wiki/ClipboardManager/
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::hash_map::Entry,
     sync::{
@@ -47,12 +46,14 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+use crate::linux::clipboard_files;
+use crate::linux::platform::clipboard_image;
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-static CLIPBOARD: Mutex<Option<GlobalClipboard>> = parking_lot::const_mutex(None);
+static CLIPBOARD: Mutex<Option<GlobalClipboard>> = Mutex::new(None);
 
 x11rb::atom_manager! {
     pub Atoms: AtomCookies {
@@ -1105,65 +1106,49 @@ impl Clipboard {
         Ok(Self { inner: ctx })
     }
 
-    pub(crate) fn set_text(
+    pub(crate) fn set(
         &self,
-        message: Cow<'_, str>,
+        item: &ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let data = vec![ClipboardData {
-            bytes: message.into_owned().into_bytes(),
-            format: self.inner.atoms.UTF8_STRING,
-        }];
-        self.inner.write(data, selection, wait)
-    }
-
-    /// Puts files on the clipboard as a URI list, GNOME's list and their paths as text, the formats file managers read.
-    pub(crate) fn set_files(
-        &self,
-        paths: &gpui::ExternalPaths,
-        text: String,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        use crate::linux::clipboard_files::{gnome_copied_files, uri_list};
-        let data = vec![
-            ClipboardData {
-                bytes: uri_list(paths).into_bytes(),
+        let mut data = Vec::new();
+        if let ClipboardKind::Clipboard = selection
+            && let Some(image) = clipboard_image(item)
+        {
+            let format = self
+                .inner
+                .server
+                .conn
+                .intern_atom(false, image.format.mime_type().as_bytes())
+                .map_err(into_unknown)?
+                .reply()
+                .map_err(into_unknown)?
+                .atom;
+            data.push(ClipboardData {
+                bytes: image.bytes.clone(),
+                format,
+            });
+        }
+        if let ClipboardKind::Clipboard = selection
+            && let Some(paths) = clipboard_files::paths_of(item)
+        {
+            data.push(ClipboardData {
+                bytes: clipboard_files::uri_list(paths).into_bytes(),
                 format: self.inner.atoms.URI_LIST,
-            },
-            ClipboardData {
-                bytes: gnome_copied_files(paths).into_bytes(),
+            });
+            data.push(ClipboardData {
+                bytes: clipboard_files::gnome_copied_files(paths).into_bytes(),
                 format: self.inner.atoms.GNOME_COPIED_FILES,
-            },
-            ClipboardData {
-                bytes: text.into_bytes(),
+            });
+        }
+        let text = clipboard_files::bytes_for(item, "UTF8_STRING");
+        if text.is_some() || data.is_empty() {
+            data.push(ClipboardData {
+                bytes: text.unwrap_or_default(),
                 format: self.inner.atoms.UTF8_STRING,
-            },
-        ];
-        self.inner.write(data, selection, wait)
-    }
-
-    #[allow(unused)]
-    pub(crate) fn set_image(
-        &self,
-        image: Image,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let format = self
-            .inner
-            .server
-            .conn
-            .intern_atom(false, image.format.mime_type().as_bytes())
-            .map_err(into_unknown)?
-            .reply()
-            .map_err(into_unknown)?
-            .atom;
-        let data = vec![ClipboardData {
-            bytes: image.bytes,
-            format,
-        }];
+            });
+        }
         self.inner.write(data, selection, wait)
     }
 
@@ -1185,18 +1170,20 @@ impl Clipboard {
             self.inner.atoms.URI_LIST,
             self.inner.atoms.GNOME_COPIED_FILES,
         ];
-        let with_files: Vec<Atom> = file_list_atoms
-            .iter()
-            .chain(&text_format_atoms)
-            .copied()
-            .collect();
-
-        let result = match self.inner.read(selection, preferences, &with_files)? {
+        let with_files;
+        let formats = match selection {
+            ClipboardKind::Clipboard => {
+                with_files = [file_list_atoms.as_slice(), &text_format_atoms].concat();
+                with_files.as_slice()
+            }
+            ClipboardKind::Primary | ClipboardKind::Secondary => text_format_atoms.as_slice(),
+        };
+        let result = match self.inner.read(selection, preferences, formats)? {
             ReadData::Image(image) => return Ok(image.into()),
             ReadData::Text(data) if file_list_atoms.contains(&data.format) => {
-                if let Some(item) = crate::linux::clipboard_files::item_from_list(
-                    &String::from_utf8_lossy(&data.bytes),
-                ) {
+                if let Some(item) =
+                    clipboard_files::item_from_list(&String::from_utf8_lossy(&data.bytes))
+                {
                     return Ok(item);
                 }
                 // (a list with no local file, a web address: the text the program offers beside it)
@@ -1263,7 +1250,7 @@ impl Drop for Clipboard {
 }
 
 /// Threads handing a dropped clipboard's data to the clipboard manager.
-static HANDOVERS: Mutex<Vec<JoinHandle<()>>> = parking_lot::const_mutex(Vec::new());
+static HANDOVERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// Waits for dropped clipboards to finish handing their data to the clipboard manager.
 ///

@@ -644,6 +644,17 @@ pub struct ScrollEvent {
     pub source: ScrollSource,
 }
 
+/// The directions in which what is under a point has somewhere to scroll.
+/// See [`Window::scroll_room_at`](crate::Window::scroll_room_at).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollRoom {
+    /// Something there is wider than the box it scrolls in.
+    pub horizontal: bool,
+
+    /// Something there is taller than the box it scrolls in.
+    pub vertical: bool,
+}
+
 /// The former name of [`ScrollEvent`].
 #[deprecated(since = "0.3.0", note = "renamed to `ScrollEvent`")]
 pub type ScrollWheelEvent = ScrollEvent;
@@ -746,10 +757,12 @@ impl ScrollDelta {
         }
     }
 
-    /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
+    /// Adds same-sign deltas per axis, keeping only the newer value on a sign change.
+    /// If the units differ, returns `other`.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `pixel_delta` and apply each scroll event individually instead"
+    )]
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
         match (self, other) {
             (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
@@ -1032,8 +1045,8 @@ impl PlatformInput {
 mod test {
 
     use crate::{
-        self as gpui, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyBinding, Keystroke, Modifiers, ParentElement, Render, TestAppContext, Window, div,
+        self as gpui, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, Keystroke,
+        Modifiers, ParentElement, Render, TestAppContext, Window, div,
     };
 
     struct TestView {
@@ -1068,15 +1081,10 @@ mod test {
 
     #[gpui::test]
     fn test_on_events(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window_sync(Default::default(), |_, cx| {
-                cx.new(|cx| TestView {
-                    saw_key_down: false,
-                    saw_action: false,
-                    focus_handle: cx.focus_handle(),
-                })
-            })
-            .unwrap()
+        let window = cx.add_window(|_, cx| TestView {
+            saw_key_down: false,
+            saw_action: false,
+            focus_handle: cx.focus_handle(),
         });
 
         cx.update(|cx| {
@@ -1105,7 +1113,7 @@ mod test {
     fn test_multi_modifier_gesture_does_not_dispatch_standalone_modifier_binding(
         cx: &mut TestAppContext,
     ) {
-        let (test_view, cx) = cx.add_window_view(|_, cx| TestView {
+        let (test_view, ref mut cx) = cx.add_window_view(|_, cx| TestView {
             saw_key_down: false,
             saw_action: false,
             focus_handle: cx.focus_handle(),

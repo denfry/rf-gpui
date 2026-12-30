@@ -9,13 +9,15 @@ use filedescriptor::Pipe;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
+use crate::linux::clipboard_files::{self, GNOME_COPIED_FILES_MIME_TYPE, URI_LIST_MIME_TYPE};
+use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
-pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+pub(crate) const FILE_LIST_MIME_TYPE: &str = URI_LIST_MIME_TYPE;
+const FILE_MIME_TYPES: [&str; 2] = [URI_LIST_MIME_TYPE, GNOME_COPIED_FILES_MIME_TYPE];
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
@@ -100,14 +102,11 @@ impl<T: ReceiveData> DataOffer<T> {
     /// Files another program copied (a file manager's Copy), as their paths and as text; `None` when it offers no list of local
     /// files.
     fn read_files(&self, connection: &Connection) -> Option<ClipboardItem> {
-        use crate::linux::clipboard_files::{
-            GNOME_COPIED_FILES_MIME_TYPE, URI_LIST_MIME_TYPE, item_from_list,
-        };
-        [URI_LIST_MIME_TYPE, GNOME_COPIED_FILES_MIME_TYPE]
+        FILE_MIME_TYPES
             .into_iter()
             .filter(|mime_type| self.has_mime_type(mime_type))
             .find_map(|mime_type| {
-                item_from_list(&String::from_utf8_lossy(
+                clipboard_files::item_from_list(&String::from_utf8_lossy(
                     &self.read_bytes(connection, mime_type)?,
                 ))
             })
@@ -200,12 +199,33 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
+    /// File managers look for a file list before falling back to plain text.
+    pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
+        let mut types = Vec::new();
+        if let Some(image) = clipboard_image(item) {
+            types.push(image.format.mime_type().to_string());
+        }
+        let files = clipboard_files::paths_of(item).is_some();
+        if files {
+            types.extend(FILE_MIME_TYPES.map(str::to_owned));
+        }
+        if files || item.text().is_some() {
+            types.extend(TEXT_MIME_TYPES.map(str::to_owned));
+        }
+        types
+    }
+
     pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
-        // (files are answered in the format asked for: a file list, GNOME's list or their paths as text)
-        if let Some(bytes) = self
-            .contents
-            .as_ref()
-            .and_then(|contents| crate::linux::clipboard_files::bytes_for(contents, &mime_type))
+        let Some(contents) = self.contents.as_ref() else {
+            return;
+        };
+        if let Some(image) = clipboard_image(contents)
+            && image.format.mime_type() == mime_type
+        {
+            self.send_bytes(fd, image.bytes.clone());
+        } else if (TEXT_MIME_TYPES.contains(&mime_type.as_str())
+            || FILE_MIME_TYPES.contains(&mime_type.as_str()))
+            && let Some(bytes) = clipboard_files::bytes_for(contents, &mime_type)
         {
             self.send_bytes(fd, bytes);
         }
@@ -303,6 +323,33 @@ impl Clipboard {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn an_image_is_offered_in_its_own_format_and_text_as_text() {
+        let png = Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]);
+        let image = ClipboardItem::new_image(&png);
+        assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
+        let text = ClipboardItem::new_string("hello".into());
+        assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+    }
+
+    #[test]
+    fn copying_files_preserves_the_image_and_text_offers() {
+        use gpui::{ClipboardEntry, ExternalPaths};
+
+        let png = Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]);
+        let mut item = ClipboardItem::new_image(&png);
+        let paths = ExternalPaths(["/tmp/a b".into()].into_iter().collect());
+        item.entries.push(ClipboardEntry::ExternalPaths(paths));
+        let types = Clipboard::mime_types(&item);
+        for file in ["text/uri-list", "x-special/gnome-copied-files"] {
+            assert!(types.iter().any(|mime| mime == file));
+        }
+        assert!(types.iter().any(|mime| mime == png.format.mime_type()));
+        for text in TEXT_MIME_TYPES {
+            assert!(types.iter().any(|mime| mime == text));
+        }
+    }
 
     #[test]
     fn empty_image_transfer_falls_back_to_next_offer() {
