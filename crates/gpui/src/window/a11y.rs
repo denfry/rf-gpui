@@ -104,10 +104,11 @@ pub(crate) mod debug;
 
 #[cfg(debug_assertions)]
 use crate::EntityId;
-use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
+use crate::{App, Bounds, FocusId, Pixels, SharedString, Task, Window};
 #[cfg(doc)]
 use crate::{Drawable, Element, GlobalElementId, Interactivity, StatefulInteractiveElement, div};
 use accesskit::{Action, NodeId, TreeUpdate};
+use gpui_scheduler::Instant;
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
@@ -115,6 +116,19 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
+
+/// A tree that takes longer than this to send is heavy: it waits until the
+/// window has been quiet for [`QUIET`]. A document of thousands of paragraphs
+/// takes over 100 ms, and scrolling it moves every one of them.
+const HEAVY: Duration = Duration::from_millis(16);
+
+/// How long no frame may be drawn before a heavy tree is sent.
+pub(super) const QUIET: Duration = Duration::from_millis(100);
+
+/// In a window that is never quiet, a heavy tree is still sent this often, or
+/// after ten times what the last one took if that is longer.
+const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
 pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
@@ -149,6 +163,12 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    /// How long the last tree took to send.
+    last_send: Duration,
+    /// When the first frame since the last tree was drawn without one.
+    held_since: Option<Instant>,
+    /// Wakes the window once it is quiet; each held frame starts it anew.
+    pub(super) quiet: Option<Task<()>>,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     transaction_depth: usize,
@@ -196,6 +216,9 @@ impl A11y {
             force_disabled,
             active_flag,
             active_this_frame: false,
+            last_send: Duration::ZERO,
+            held_since: None,
+            quiet: None,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             transaction_depth: 0,
@@ -236,6 +259,32 @@ impl A11y {
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
         self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+    }
+
+    /// Whether this frame goes without a tree because the last one was
+    /// [`HEAVY`]. The frame then draws as if accessibility was off, and
+    /// assistive technology keeps the tree it has.
+    pub(super) fn hold_heavy_tree(&mut self, now: Instant) -> bool {
+        if !self.active_this_frame || self.last_send < HEAVY {
+            return false;
+        }
+        let since = *self.held_since.get_or_insert(now);
+        if now.duration_since(since) >= LONGEST_WAIT.max(self.last_send * 10) {
+            return false;
+        }
+        self.active_this_frame = false;
+        true
+    }
+
+    /// The window was quiet for [`QUIET`]: its next frame has a tree.
+    pub(super) fn release_heavy_tree(&mut self) {
+        self.last_send = Duration::ZERO;
+    }
+
+    pub(super) fn tree_sent(&mut self, took: Duration) {
+        self.last_send = took;
+        self.held_since = None;
+        self.quiet = None;
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -396,11 +445,16 @@ impl A11y {
     }
 
     /// Clear per-frame state and push the root node to start a new frame.
-    pub(crate) fn begin_frame(&mut self) {
+    ///
+    /// `root_bounds` is the window's content area, in physical pixels like every other node.
+    /// Without it, UI Automation reports the native window's rectangle, whose corners are on the
+    /// frame. NVDA looks for a status bar at the bottom-left corner.
+    pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
-        self.nodes.begin_frame(self.window_title.as_ref());
+        self.nodes
+            .begin_frame(self.window_title.as_ref(), root_bounds);
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
@@ -603,7 +657,7 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>) {
+    fn begin_frame(&mut self, window_title: Option<&SharedString>, root_bounds: accesskit::Rect) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -611,6 +665,7 @@ impl A11yNodeBuilder {
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
+        root_node.set_bounds(root_bounds);
         if let Some(title) = window_title {
             root_node.set_label(title.to_string());
         }
@@ -772,7 +827,9 @@ mod tests {
     use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
     use crate::{Bounds, FocusId};
     use accesskit::{NodeId, Role};
+    use gpui_scheduler::Instant;
     use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::Duration;
 
     fn test_node() -> accesskit::Node {
         accesskit::Node::new(Role::GenericContainer)
@@ -780,13 +837,13 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None);
+        builder.begin_frame(None, accesskit::Rect::ZERO);
         builder
     }
 
     fn new_a11y() -> A11y {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
-        a11y.begin_frame();
+        a11y.begin_frame(accesskit::Rect::ZERO);
         a11y
     }
 
@@ -801,6 +858,28 @@ mod tests {
                 assert_eq!(a11y.is_active(), !force_disabled && active);
             }
         }
+    }
+
+    #[test]
+    fn a_heavy_tree_waits_for_a_quiet_window() {
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
+        let start = Instant::now();
+        let mut held = |a11y: &mut A11y, ms: u64| {
+            a11y.sync_active_flag();
+            let held = a11y.hold_heavy_tree(start + Duration::from_millis(ms));
+            assert_eq!(a11y.is_active(), !held);
+            held
+        };
+        assert!(!held(&mut a11y, 0), "the first tree is sent at once");
+        a11y.tree_sent(Duration::from_millis(2));
+        assert!(!held(&mut a11y, 10), "a light one goes with every frame");
+        a11y.tree_sent(Duration::from_millis(50));
+        assert!(held(&mut a11y, 20) && held(&mut a11y, 900));
+        a11y.release_heavy_tree();
+        assert!(!held(&mut a11y, 1000), "the window was quiet");
+        a11y.tree_sent(Duration::from_millis(200));
+        assert!(held(&mut a11y, 1100) && held(&mut a11y, 3000));
+        assert!(!held(&mut a11y, 3100), "a window that is never quiet");
     }
 
     #[test]

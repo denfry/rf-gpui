@@ -350,8 +350,6 @@ impl Platform for WebPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
-    fn hide(&self) {}
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         vec![self.active_display.clone()]
     }
@@ -506,6 +504,10 @@ impl Platform for WebPlatform {
         self.callbacks.borrow_mut().reopen = Some(callback);
     }
 
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
+
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow::anyhow!(
             "Idle sleep prevention for {reason:?} is not supported in the browser"
@@ -540,6 +542,7 @@ impl Platform for WebPlatform {
             CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => {
                 "ns-resize"
             }
+            CursorStyle::AllScroll => "all-scroll",
             CursorStyle::ResizeUpLeftDownRight => "nesw-resize",
             CursorStyle::ResizeUpRightDownLeft => "nwse-resize",
             CursorStyle::ResizeColumn => "col-resize",
